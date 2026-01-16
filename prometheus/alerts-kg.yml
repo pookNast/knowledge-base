@@ -1,0 +1,70 @@
+# Knowledge Graph Alerting Rules
+# Created for OBS-006: Prometheus alerts for KG monitoring
+
+groups:
+  - name: knowledge-graph
+    interval: 30s
+    rules:
+      # KGSearchLatencyHigh: p99 latency exceeds 500ms for 5 minutes
+      - alert: KGSearchLatencyHigh
+        expr: histogram_quantile(0.99, sum(rate(kg_search_latency_seconds_bucket[5m])) by (le, search_type)) > 0.5
+        for: 5m
+        labels:
+          severity: warning
+          component: knowledge-graph
+          team: engineer-team
+        annotations:
+          summary: "Knowledge Graph search latency is high"
+          description: "p99 search latency for {{ $labels.search_type }} is {{ $value | printf \"%.3f\" }}s (threshold: 500ms) for more than 5 minutes"
+          runbook_url: "https://docs.engineer-team.local/runbooks/kg-latency"
+
+      # KGComponentUnhealthy: Any KG component reports unhealthy status
+      - alert: KGComponentUnhealthy
+        expr: kg_index_status{service=~".+"} != 1
+        for: 1m
+        labels:
+          severity: critical
+          component: knowledge-graph
+          team: engineer-team
+        annotations:
+          summary: "Knowledge Graph component {{ $labels.service }} is unhealthy"
+          description: "Service {{ $labels.service }} has been unhealthy (status={{ $value }}) for more than 1 minute"
+          runbook_url: "https://docs.engineer-team.local/runbooks/kg-health"
+
+      # KGErrorRateHigh: Error rate exceeds 5% of total requests
+      - alert: KGErrorRateHigh
+        expr: |
+          (
+            sum(rate(kg_search_total{status="error"}[5m]))
+            /
+            sum(rate(kg_search_total[5m]))
+          ) > 0.05
+        for: 5m
+        labels:
+          severity: warning
+          component: knowledge-graph
+          team: engineer-team
+        annotations:
+          summary: "Knowledge Graph error rate is high"
+          description: "Error rate is {{ $value | humanizePercentage }} (threshold: 5%) over the last 5 minutes"
+          runbook_url: "https://docs.engineer-team.local/runbooks/kg-errors"
+
+      # KGIndexNotReady: Vector index has fewer indexed vectors than total points
+      - alert: KGIndexNotReady
+        expr: |
+          (
+            kg_vector_count{collection=~".+"}
+            <
+            kg_vector_count{collection=~".+"} offset 30m * 0.95
+          )
+          and
+          kg_vector_count{collection=~".+"} > 0
+        for: 30m
+        labels:
+          severity: warning
+          component: knowledge-graph
+          team: engineer-team
+        annotations:
+          summary: "Knowledge Graph index {{ $labels.collection }} may not be ready"
+          description: "Collection {{ $labels.collection }} has {{ $value }} vectors, which is less than 95% of 30 minutes ago. Index may be rebuilding or unhealthy."
+          runbook_url: "https://docs.engineer-team.local/runbooks/kg-index"

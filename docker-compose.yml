@@ -1,0 +1,698 @@
+networks:
+  # Primary network for general services
+  engineer-team-net:
+    driver: bridge
+  # Internal network for KG components (neo4j, qdrant, redis) - no external access
+  kg-internal:
+    driver: bridge
+    internal: true
+  # External network for claude services integration
+  claude-services:
+    external: true
+
+volumes:
+  neo4j-data:
+  neo4j-logs:
+  qdrant-data:
+  redis-data:
+  prometheus-data:
+  context7-cache-data:
+  postgres-data:
+
+services:
+  # ============================================================================
+  # ENGINEER-TEAM-API — FastAPI Control Plane
+  # ============================================================================
+  engineer-team-api:
+    build:
+      context: services/api
+      dockerfile: Dockerfile
+
+    container_name: engineer-team-api
+    hostname: engineer-team-api
+    restart: unless-stopped
+    networks:
+      - engineer-team-net
+      - kg-internal
+      - claude-services
+    ports:
+      - "8200:8200"
+    environment:
+      - PYTHONUNBUFFERED=1
+      - ENVIRONMENT=production
+      - LOG_LEVEL=INFO
+      - NEO4J_HOST=neo4j
+      - NEO4J_PORT=7687
+      - NEO4J_TLS_ENABLED=${NEO4J_TLS_ENABLED:-true}
+      - NEO4J_USERNAME=${NEO4J_USERNAME:-neo4j}
+      - NEO4J_PASSWORD=${NEO4J_PASSWORD:-default_password}
+      - QDRANT_HOST=qdrant
+      - QDRANT_PORT=6333
+      - QDRANT_TLS_ENABLED=${QDRANT_TLS_ENABLED:-false}
+      - REDIS_HOST=redis-streams
+      - REDIS_PORT=6379
+      - PROMETHEUS_URL=http://prometheus:9090
+      - CONTEXT7_CACHE_URL=http://context7-cache:8100
+    volumes:
+      - ./api:/app/api
+      - ./playbooks:/app/playbooks:ro
+      - ./config:/app/config:ro
+    depends_on:
+      neo4j:
+        condition: service_healthy
+      qdrant:
+        condition: service_healthy
+      redis-streams:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8200/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+    mem_limit: 2g
+    cpus: '2'
+    user: "1000:1000"
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # ============================================================================
+  # NEO4J — Relational Knowledge Graph (Community 5.26+)
+  # ============================================================================
+  neo4j:
+    image: neo4j:5.26-community
+    container_name: engineer-team-neo4j
+    hostname: neo4j
+    restart: unless-stopped
+    networks:
+      - kg-internal
+    # Ports exposed only within kg-internal network (no host binding for security)
+    expose:
+      - "7474"
+      - "7687"
+    environment:
+      - NEO4J_AUTH=${NEO4J_USERNAME:-neo4j}/${NEO4J_PASSWORD:-default_password}
+      - NEO4J_ACCEPT_LICENSE_AGREEMENT=yes
+      - NEO4J_server_memory_heap_initial__size=1g
+      - NEO4J_server_memory_heap_max__size=2g
+      - NEO4J_server_memory_pagecache_size=1g
+      - NEO4J_db_transaction_timeout=60s
+      - NEO4J_dbms_transaction_bookmark_timeout=30s
+      - NEO4J_server_bolt_listen__address=0.0.0.0:7687
+      - NEO4J_server_http_listen__address=0.0.0.0:7474
+      - NEO4J_server_bolt_tls__level=REQUIRED
+      - NEO4J_dbms_ssl_policy_bolt_enabled=true
+      - NEO4J_dbms_ssl_policy_bolt_base__directory=/var/lib/neo4j/certificates/bolt
+      - NEO4J_dbms_ssl_policy_bolt_private__key=private.key
+      - NEO4J_dbms_ssl_policy_bolt_public__certificate=public.crt
+      - NEO4J_dbms_ssl_policy_bolt_client__auth=NONE
+    volumes:
+      - neo4j-data:/var/lib/neo4j/data
+      - neo4j-logs:/var/lib/neo4j/logs
+      - ./neo4j/conf:/var/lib/neo4j/conf
+      - ./neo4j/certs:/var/lib/neo4j/certificates/bolt:ro
+    healthcheck:
+      test: ["CMD", "cypher-shell", "-u", "${NEO4J_USERNAME:-neo4j}", "-p", "${NEO4J_PASSWORD:-default_password}", "MATCH (n) RETURN 1 LIMIT 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 45s
+    mem_limit: 3g
+    cpus: '2'
+    user: "7474:7474"
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # ============================================================================
+  # QDRANT — Vector Database for Semantic Memory & Embeddings
+  # ============================================================================
+  qdrant:
+    image: qdrant/qdrant:v1.14.0
+    container_name: engineer-team-qdrant
+    hostname: qdrant
+    restart: unless-stopped
+    networks:
+      - kg-internal
+    # Ports exposed only within kg-internal network (no host binding for security)
+    expose:
+      - "6333"
+      - "6334"
+    environment:
+      - QDRANT__SERVICE__HTTP_PORT=6333
+      - QDRANT__SERVICE__GRPC_PORT=6334
+      - QDRANT__SERVICE__ENABLE_TLS=${QDRANT_TLS_ENABLED:-false}
+      - QDRANT__TLS__CERT=/qdrant/certs/server.crt
+      - QDRANT__TLS__KEY=/qdrant/certs/server.key
+      - QDRANT__STORAGE__STORAGE_PATH=/qdrant/storage
+      - QDRANT__TELEMETRY_DISABLED=true
+    volumes:
+      - qdrant-data:/qdrant/storage
+      - ./qdrant/config.yaml:/qdrant/config/production.yaml:ro
+      - ./qdrant/certs:/qdrant/certs:ro
+    healthcheck:
+      test: ["CMD", "bash", "-c", "cat < /dev/null > /dev/tcp/localhost/6333 && echo OK"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+    mem_limit: 2g
+    cpus: '1.5'
+    user: "1000:1000"
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # ============================================================================
+  # REDIS-STREAMS — Message Queue & In-Memory Cache
+  # ============================================================================
+  redis-streams:
+    image: redis:7.4-alpine
+    container_name: engineer-team-redis
+    hostname: redis-streams
+    restart: unless-stopped
+    networks:
+      - kg-internal
+    # Ports exposed only within kg-internal network (no host binding for security)
+    expose:
+      - "6379"
+    command:
+      - redis-server
+      - "--appendonly"
+      - "yes"
+      - "--appendfsync"
+      - "everysec"
+      - "--maxmemory"
+      - "2gb"
+      - "--maxmemory-policy"
+      - "allkeys-lru"
+      - "--databases"
+      - "16"
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 15s
+    mem_limit: 2g
+    cpus: '1'
+    user: "999:999"
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # ============================================================================
+  # POSTGRESQL — Relational Database for SEO Data
+  # ============================================================================
+  postgres:
+    image: postgres:16-alpine
+    container_name: engineer-team-postgres
+    hostname: postgres
+    restart: unless-stopped
+    networks:
+      - engineer-team-net
+    ports:
+      - "5432:5432"
+    environment:
+      - POSTGRES_USER=${POSTGRES_USER:-engineer_team}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-engineer_team_password}
+      - POSTGRES_DB=engineer_team
+      - PGDATA=/var/lib/postgresql/data/pgdata
+      - POSTGRES_INITDB_ARGS=-E UTF8 --locale C
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - /home/pook/engineer-team/agents/seo/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-engineer_team}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    mem_limit: 2g
+    cpus: '2'
+    user: "999:999"
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # ============================================================================
+  # PROMETHEUS — Metrics & Monitoring
+  # ============================================================================
+  prometheus:
+    image: prom/prometheus:v3.0.0
+    container_name: engineer-team-prometheus
+    hostname: prometheus
+    restart: unless-stopped
+    networks:
+      - engineer-team-net
+    ports:
+      - "9090:9090"
+    environment:
+      - TZ=UTC
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.path=/prometheus"
+      - "--storage.tsdb.retention.time=30d"
+      - "--web.console.libraries=/usr/share/prometheus/console_libraries"
+      - "--web.console.templates=/usr/share/prometheus/consoles"
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - prometheus-data:/prometheus
+    healthcheck:
+      test: ["CMD", "promtool", "check", "config", "/etc/prometheus/prometheus.yml"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
+    mem_limit: 1g
+    cpus: '1'
+    user: "65534:65534"
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # ============================================================================
+  # CONTEXT7-CACHE — Local Documentation Cache
+  # ============================================================================
+  context7-cache:
+    build:
+      context: services/mcp-adapter
+      dockerfile: Dockerfile
+
+    container_name: engineer-team-context7-cache
+    hostname: context7-cache
+    restart: unless-stopped
+    networks:
+      - engineer-team-net
+      - kg-internal
+    ports:
+      - "8100:8100"
+    environment:
+      - PYTHONUNBUFFERED=1
+      - CACHE_TTL=86400
+      - MAX_CACHE_SIZE=5gb
+      - REDIS_HOST=redis-streams
+      - REDIS_PORT=6379
+      - LOG_LEVEL=INFO
+    volumes:
+      - context7-cache-data:/cache
+      - ./context7-cache/docs:/docs:ro
+    depends_on:
+      redis-streams:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8100/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
+    mem_limit: 1.5g
+    cpus: '1'
+    user: "1000:1000"
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # ============================================================================
+  # INGESTION-WORKER — Knowledge Graph Population & Sync
+  # ============================================================================
+  ingestion-worker:
+    build:
+      context: services/ingestion
+      dockerfile: Dockerfile
+
+    container_name: engineer-team-ingestion-worker
+    hostname: ingestion-worker
+    restart: unless-stopped
+    networks:
+      - engineer-team-net
+      - kg-internal
+    environment:
+      - PYTHONUNBUFFERED=1
+      - ENVIRONMENT=production
+      - LOG_LEVEL=INFO
+      - NEO4J_HOST=neo4j
+      - NEO4J_PORT=7687
+      - NEO4J_TLS_ENABLED=${NEO4J_TLS_ENABLED:-true}
+      - NEO4J_USERNAME=${NEO4J_USERNAME:-neo4j}
+      - NEO4J_PASSWORD=${NEO4J_PASSWORD:-default_password}
+      - QDRANT_HOST=qdrant
+      - QDRANT_PORT=6333
+      - REDIS_HOST=redis-streams
+      - REDIS_PORT=6379
+      - EMBEDDING_MODEL=all-MiniLM-L6-v2
+      - CONTEXT7_CACHE_URL=http://context7-cache:8100
+      - BATCH_SIZE=100
+      - SYNC_INTERVAL=3600
+    volumes:
+      - ./workers/ingestion:/app:ro
+      - ./docs:/data/docs:ro
+      - ./config:/app/config:ro
+    depends_on:
+      neo4j:
+        condition: service_healthy
+      qdrant:
+        condition: service_healthy
+      redis-streams:
+        condition: service_healthy
+      context7-cache:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8101/health 2>/dev/null || exit 1"]
+      interval: 60s
+      timeout: 15s
+      retries: 3
+      start_period: 60s
+    mem_limit: 2g
+    cpus: '2'
+    user: "1000:1000"
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # ============================================================================
+  # DEV-BROWSER — Browser Automation Service
+  # ============================================================================
+  dev-browser:
+    build:
+      context: services/dev-browser
+      dockerfile: Dockerfile
+
+    container_name: engineer-team-dev-browser
+    hostname: dev-browser
+    restart: unless-stopped
+    networks:
+      - engineer-team-net
+    ports:
+      - "9222:9222"
+    environment:
+      - NODE_ENV=production
+      - HEADLESS=true
+      - PORT=9222
+    volumes:
+      - ./services/dev-browser/tmp:/app/tmp
+      - ./services/dev-browser/profiles:/app/profiles
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9222/"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 45s
+    mem_limit: 2g
+    cpus: '2'
+    security_opt:
+      - seccomp:unconfined
+    shm_size: 2gb
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # ============================================================================
+  # TRAEFIK — Internal Reverse Proxy (No External Web Exposure)
+  # ============================================================================
+  traefik:
+    image: traefik:v3.2
+    container_name: engineer-team-traefik
+    hostname: traefik
+    restart: unless-stopped
+    networks:
+      - engineer-team-net
+    ports:
+      # HTTP entrypoint - bind to localhost only for internal access
+      - "127.0.0.1:80:80"
+      # Traefik dashboard - bind to localhost only
+      - "127.0.0.1:8080:8080"
+    environment:
+      - TZ=UTC
+    command:
+      - "--configFile=/etc/traefik/traefik.yml"
+    volumes:
+      - ./traefik/traefik.yml:/etc/traefik/traefik.yml:ro
+      - ./traefik/dynamic:/etc/traefik/dynamic:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    depends_on:
+      engineer-team-api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "traefik", "healthcheck", "--ping"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
+    mem_limit: 512m
+    cpus: '1'
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # ============================================================================
+  # TESTING-RUNNER — pytest/Jest Test Execution & Coverage
+  # ============================================================================
+  testing-runner:
+    build:
+      context: services/anomaly-detection
+      dockerfile: Dockerfile
+
+    container_name: engineer-team-testing-runner
+    hostname: testing-runner
+    restart: unless-stopped
+    networks:
+      - engineer-team-net
+      - kg-internal
+    ports:
+      - "8102:8102"
+    environment:
+      - PYTHONUNBUFFERED=1
+      - NODE_ENV=production
+      - LOG_LEVEL=INFO
+      - NEO4J_HOST=neo4j
+      - NEO4J_PORT=7687
+      - NEO4J_TLS_ENABLED=${NEO4J_TLS_ENABLED:-true}
+      - NEO4J_USERNAME=${NEO4J_USERNAME:-neo4j}
+      - NEO4J_PASSWORD=${NEO4J_PASSWORD:-default_password}
+      - REDIS_HOST=redis-streams
+      - REDIS_PORT=6379
+      - PYTEST_CONFIG_FILE=/app/config/pytest.ini
+      - JEST_CONFIG_FILE=/app/config/jest.config.js
+      - COVERAGE_THRESHOLD=80
+    volumes:
+      - ./workers/testing:/app:ro
+      - ./tests:/data/tests:ro
+      - ./config:/app/config:ro
+      - ./coverage:/data/coverage
+    depends_on:
+      neo4j:
+        condition: service_healthy
+      redis-streams:
+        condition: service_healthy
+      engineer-team-api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8102/health"]
+      interval: 45s
+      timeout: 15s
+      retries: 3
+      start_period: 30s
+    mem_limit: 2g
+    cpus: '2'
+    user: "1000:1000"
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # ============================================================================
+  # DOCS-BUILDER — MkDocs Documentation Generation & Auto-Update
+  # ============================================================================
+  docs-builder:
+    build:
+      context: docs-site
+      dockerfile: Dockerfile
+
+    container_name: engineer-team-docs-builder
+    hostname: docs-builder
+    restart: unless-stopped
+    networks:
+      - engineer-team-net
+      - kg-internal
+    ports:
+      - "8103:8103"
+    environment:
+      - PYTHONUNBUFFERED=1
+      - ENVIRONMENT=production
+      - LOG_LEVEL=INFO
+      - NEO4J_HOST=neo4j
+      - NEO4J_PORT=7687
+      - NEO4J_TLS_ENABLED=${NEO4J_TLS_ENABLED:-true}
+      - NEO4J_USERNAME=${NEO4J_USERNAME:-neo4j}
+      - NEO4J_PASSWORD=${NEO4J_PASSWORD:-default_password}
+      - QDRANT_HOST=qdrant
+      - QDRANT_PORT=6333
+      - REDIS_HOST=redis-streams
+      - REDIS_PORT=6379
+      - DOCS_SOURCE=/docs
+      - DOCS_OUTPUT=/site
+      - BUILD_INTERVAL=3600
+      - AUTO_GENERATE_OPENAPI=true
+      - AUTO_GENERATE_MERMAID=true
+    volumes:
+      - ./workers/docs-builder:/app:ro
+      - ./docs:/docs:rw
+      - ./site:/site:rw
+      - ./config:/app/config:ro
+    depends_on:
+      neo4j:
+        condition: service_healthy
+      qdrant:
+        condition: service_healthy
+      redis-streams:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8103/health"]
+      interval: 45s
+      timeout: 15s
+      retries: 3
+      start_period: 30s
+    mem_limit: 1.5g
+    cpus: '1.5'
+    user: "1000:1000"
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # ============================================================================
+  # DATA-SANITIZER — Data Anonymization Service
+  # ============================================================================
+  data-sanitizer:
+    build:
+      context: /home/pook/forms-proxy-v4/anonymizer
+      dockerfile: Dockerfile
+    container_name: engineer-team-data-sanitizer
+    hostname: data-sanitizer
+    restart: unless-stopped
+    networks:
+      - engineer-team-net
+      - claude-services
+    ports:
+      - "5000:5000"
+    environment:
+      - PYTHONUNBUFFERED=1
+      - LOG_LEVEL=INFO
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:5000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    labels:
+      - "com.engineer-team.service=data-sanitizer"
+      - "com.engineer-team.version=1.0.0"
+    mem_limit: 512m
+    cpus: '0.5'
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # ============================================================================
+  # OPENCODE-RALPH-PROXY — Stateless Code Review Proxy (Gemini via OpenCode)
+  # ============================================================================
+  opencode-ralph-proxy:
+    build:
+      context: /home/pook/opencode-ralph
+      dockerfile: Dockerfile
+
+    container_name: engineer-team-ralph-proxy
+    hostname: opencode-ralph-proxy
+    restart: unless-stopped
+    networks:
+      - engineer-team-net
+      - claude-services
+    ports:
+      - "5050:5050"
+    environment:
+      - OPENCODE_MODEL=gemini-2.0-flash-exp
+      - PORT=5050
+      - LOG_LEVEL=INFO
+    healthcheck:
+      test: ["NONE"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
+    mem_limit: 512m
+    cpus: '1'
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+    labels:
+      - "com.engineer-team.service=opencode-ralph-proxy"
+      - "com.engineer-team.version=1.0.0"
+
+  # ============================================================================
+  # OPENCODE-RALPH-GLM — Code Review Proxy (GLM via OpenCode)
+  # ============================================================================
+  opencode-ralph-glm:
+    build:
+      context: /home/pook/opencode-ralph-glm
+      dockerfile: Dockerfile
+
+    container_name: engineer-team-ralph-glm
+    hostname: opencode-ralph-glm
+    restart: unless-stopped
+    networks:
+      - engineer-team-net
+      - claude-services
+    ports:
+      - "5051:5051"
+    environment:
+      - OPENCODE_MODEL=glm-4-plus
+      - PORT=5051
+      - LOG_LEVEL=INFO
+    healthcheck:
+      test: ["NONE"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
+    mem_limit: 512m
+    cpus: '1'
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+    labels:
+      - "com.engineer-team.service=opencode-ralph-glm"
+      - "com.engineer-team.version=1.0.0"

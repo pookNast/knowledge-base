@@ -1,0 +1,114 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://engineer-team.local/schemas/event.schema.json",
+  "title": "Knowledge Graph Event",
+  "description": "Schema for Knowledge Graph events tracking task completions, code changes, discussions, decisions, and errors",
+  "type": "object",
+  "required": ["event_id", "event_type", "description", "timestamp"],
+  "properties": {
+    "event_id": {
+      "type": "string",
+      "description": "Unique identifier for the event (format: evt_{unix_timestamp}_{hex_suffix})",
+      "pattern": "^evt_[0-9]+_[a-f0-9]+$",
+      "examples": ["evt_1768519892_610005e4", "evt_1768520000_abc12345"]
+    },
+    "event_type": {
+      "type": "string",
+      "description": "Category of the event",
+      "enum": ["task_completion", "code_change", "discussion", "decision", "error"],
+      "examples": ["task_completion", "code_change"]
+    },
+    "description": {
+      "type": "string",
+      "description": "Human-readable description of the event",
+      "minLength": 1,
+      "maxLength": 2000,
+      "examples": [
+        "Completed implementation of JSON Schema for KG events",
+        "Fixed critical bug in authentication flow"
+      ]
+    },
+    "timestamp": {
+      "type": "string",
+      "description": "ISO 8601 formatted timestamp when the event occurred",
+      "format": "date-time",
+      "examples": ["2026-01-15T23:31:32Z", "2026-01-15T18:33:24+00:00"]
+    },
+    "tags": {
+      "type": "array",
+      "description": "Optional array of categorization tags for filtering and search",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 50,
+        "pattern": "^[a-z0-9][a-z0-9-]*[a-z0-9]$|^[a-z0-9]$"
+      },
+      "uniqueItems": true,
+      "default": [],
+      "examples": [
+        ["backend", "api", "authentication"],
+        ["bugfix", "critical", "production"]
+      ]
+    },
+    "metadata": {
+      "type": "object",
+      "description": "Optional additional structured data specific to the event type",
+      "additionalProperties": true,
+      "default": {},
+      "examples": [
+        {"files_changed": ["src/main.py", "tests/test_main.py"], "lines_added": 42},
+        {"agent": "backend-developer", "iteration_count": 3}
+      ]
+    }
+  },
+  "additionalProperties": false,
+  "examples": [
+    {
+      "event_id": "evt_1768519892_610005e4",
+      "event_type": "task_completion",
+      "description": "Completed implementation of JSON Schema for Knowledge Graph events",
+      "timestamp": "2026-01-15T19:30:00Z",
+      "tags": ["schema", "knowledge-graph", "backend"],
+      "metadata": {
+        "files_changed": ["schemas/event.schema.json"],
+        "agent": "backend-developer"
+      }
+    },
+    {
+      "event_id": "evt_1768520100_def67890",
+      "event_type": "code_change",
+      "description": "Refactored authentication module to use JWT tokens",
+      "timestamp": "2026-01-15T19:35:00Z",
+      "tags": ["auth", "refactor", "security"],
+      "metadata": {
+        "files_changed": ["src/auth.py", "src/middleware.py"],
+        "breaking_change": false
+      }
+    },
+    {
+      "event_id": "evt_1768520200_11223344",
+      "event_type": "decision",
+      "description": "Decided to use PostgreSQL for primary data storage",
+      "timestamp": "2026-01-15T19:40:00Z"
+    },
+    {
+      "event_id": "evt_1768520300_55667788",
+      "event_type": "error",
+      "description": "Production database connection timeout during peak load",
+      "timestamp": "2026-01-15T19:45:00Z",
+      "tags": ["production", "database", "incident"],
+      "metadata": {
+        "severity": "high",
+        "resolved": true,
+        "resolution_time_minutes": 15
+      }
+    },
+    {
+      "event_id": "evt_1768520400_99aabbcc",
+      "event_type": "discussion",
+      "description": "Team discussion about API versioning strategy",
+      "timestamp": "2026-01-15T19:50:00Z",
+      "tags": ["api", "architecture", "planning"]
+    }
+  ]
+}

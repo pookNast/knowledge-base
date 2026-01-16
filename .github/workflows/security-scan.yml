@@ -1,0 +1,245 @@
+name: Security Scan - Dependency Vulnerabilities
+
+on:
+  pull_request:
+    branches:
+      - main
+      - master
+      - develop
+    paths:
+      - '**/requirements*.txt'
+      - 'pyproject.toml'
+      - 'setup.py'
+      - '.github/workflows/security-scan.yml'
+  schedule:
+    # Weekly scan: every Monday at 6:00 AM UTC
+    - cron: '0 6 * * 1'
+  workflow_dispatch:
+    inputs:
+      fail_on_severity:
+        description: 'Minimum severity to fail on'
+        required: false
+        default: 'high'
+        type: choice
+        options:
+          - low
+          - medium
+          - high
+          - critical
+
+env:
+  PYTHON_VERSION: '3.12'
+
+jobs:
+  pip-audit:
+    name: pip-audit Dependency Scan
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: main
+            requirements: requirements.txt
+          - name: api
+            requirements: services/api/requirements.txt
+          - name: ingestion
+            requirements: services/ingestion/requirements.txt
+          - name: kg-sync
+            requirements: services/kg-sync/requirements.txt
+          - name: anomaly-detection
+            requirements: services/anomaly-detection/requirements.txt
+          - name: mcp-adapter
+            requirements: services/mcp-adapter/requirements.txt
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: 'pip'
+
+      - name: Install pip-audit
+        run: |
+          python -m pip install --upgrade pip
+          pip install pip-audit
+
+      - name: Check if requirements file exists
+        id: check_file
+        run: |
+          if [ -f "${{ matrix.requirements }}" ]; then
+            echo "exists=true" >> $GITHUB_OUTPUT
+            echo "✓ Found ${{ matrix.requirements }}"
+          else
+            echo "exists=false" >> $GITHUB_OUTPUT
+            echo "⚠ ${{ matrix.requirements }} not found, skipping"
+          fi
+
+      - name: Run pip-audit
+        id: audit
+        if: steps.check_file.outputs.exists == 'true'
+        continue-on-error: true
+        run: |
+          echo "## Scanning ${{ matrix.name }} dependencies" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+
+          # Run pip-audit and capture output
+          pip-audit \
+            --requirement ${{ matrix.requirements }} \
+            --format json \
+            --output pip-audit-${{ matrix.name }}.json \
+            --strict \
+            --progress-spinner off \
+            2>&1 | tee pip-audit-${{ matrix.name }}.log || true
+
+          # Check for vulnerabilities
+          if [ -f pip-audit-${{ matrix.name }}.json ]; then
+            VULN_COUNT=$(jq 'length' pip-audit-${{ matrix.name }}.json)
+            echo "vuln_count=$VULN_COUNT" >> $GITHUB_OUTPUT
+
+            if [ "$VULN_COUNT" -gt 0 ]; then
+              echo "### ⚠️ Found $VULN_COUNT vulnerabilities in ${{ matrix.name }}" >> $GITHUB_STEP_SUMMARY
+              jq -r '.[] | "- **\(.name)** \(.version): \(.vulns[].id) - \(.vulns[].description // "No description")"' pip-audit-${{ matrix.name }}.json >> $GITHUB_STEP_SUMMARY 2>/dev/null || true
+            else
+              echo "### ✅ No vulnerabilities found in ${{ matrix.name }}" >> $GITHUB_STEP_SUMMARY
+            fi
+          else
+            echo "vuln_count=0" >> $GITHUB_OUTPUT
+            echo "### ✅ No vulnerabilities found in ${{ matrix.name }}" >> $GITHUB_STEP_SUMMARY
+          fi
+
+      - name: Check for high/critical vulnerabilities
+        id: severity_check
+        if: steps.check_file.outputs.exists == 'true' && steps.audit.outputs.vuln_count != '0'
+        run: |
+          # Determine fail threshold
+          FAIL_SEVERITY="${{ github.event.inputs.fail_on_severity || 'high' }}"
+
+          # Check if any high or critical vulnerabilities exist
+          HIGH_CRIT_COUNT=0
+
+          if [ -f pip-audit-${{ matrix.name }}.json ]; then
+            # pip-audit doesn't always provide severity, so we check against known databases
+            # For now, we treat all vulnerabilities from pip-audit as actionable
+            HIGH_CRIT_COUNT=$(jq '[.[] | .vulns[] | select(.id | test("CVE|GHSA|PYSEC"))] | length' pip-audit-${{ matrix.name }}.json 2>/dev/null || echo "0")
+          fi
+
+          echo "high_crit_count=$HIGH_CRIT_COUNT" >> $GITHUB_OUTPUT
+
+          # On PRs, fail if high/critical vulnerabilities found
+          if [ "${{ github.event_name }}" == "pull_request" ] && [ "$HIGH_CRIT_COUNT" -gt 0 ]; then
+            echo "❌ Found $HIGH_CRIT_COUNT high/critical vulnerabilities - failing PR check"
+            echo "" >> $GITHUB_STEP_SUMMARY
+            echo "### ❌ PR Check Failed" >> $GITHUB_STEP_SUMMARY
+            echo "Found vulnerabilities that must be resolved before merging." >> $GITHUB_STEP_SUMMARY
+            exit 1
+          fi
+
+      - name: Upload audit results
+        if: always() && steps.check_file.outputs.exists == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: pip-audit-${{ matrix.name }}
+          path: |
+            pip-audit-${{ matrix.name }}.json
+            pip-audit-${{ matrix.name }}.log
+          retention-days: 30
+
+  # Aggregate results and create summary
+  summary:
+    name: Security Scan Summary
+    runs-on: ubuntu-latest
+    needs: pip-audit
+    if: always()
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: audit-results
+          pattern: pip-audit-*
+          merge-multiple: false
+
+      - name: Generate summary report
+        run: |
+          echo "# 🔒 Dependency Security Scan Report" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "**Scan Type:** ${{ github.event_name == 'schedule' && 'Weekly Scheduled Scan' || github.event_name == 'pull_request' && 'Pull Request Check' || 'Manual Trigger' }}" >> $GITHUB_STEP_SUMMARY
+          echo "**Date:** $(date -u '+%Y-%m-%d %H:%M:%S UTC')" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+
+          TOTAL_VULNS=0
+          echo "## Results by Component" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+
+          for dir in audit-results/pip-audit-*/; do
+            if [ -d "$dir" ]; then
+              COMPONENT=$(basename "$dir" | sed 's/pip-audit-//')
+              JSON_FILE="$dir/pip-audit-${COMPONENT}.json"
+
+              if [ -f "$JSON_FILE" ]; then
+                COUNT=$(jq 'length' "$JSON_FILE" 2>/dev/null || echo "0")
+                TOTAL_VULNS=$((TOTAL_VULNS + COUNT))
+
+                if [ "$COUNT" -gt 0 ]; then
+                  echo "- **$COMPONENT**: ⚠️ $COUNT vulnerabilities" >> $GITHUB_STEP_SUMMARY
+                else
+                  echo "- **$COMPONENT**: ✅ Clean" >> $GITHUB_STEP_SUMMARY
+                fi
+              fi
+            fi
+          done
+
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "---" >> $GITHUB_STEP_SUMMARY
+          echo "**Total Vulnerabilities Found:** $TOTAL_VULNS" >> $GITHUB_STEP_SUMMARY
+
+          if [ "$TOTAL_VULNS" -gt 0 ]; then
+            echo "" >> $GITHUB_STEP_SUMMARY
+            echo "⚠️ Please review and update affected dependencies." >> $GITHUB_STEP_SUMMARY
+          fi
+
+      - name: Create issue for scheduled scan findings
+        if: github.event_name == 'schedule' && needs.pip-audit.result == 'failure'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const title = `🔒 Weekly Security Scan: Vulnerabilities Detected - ${new Date().toISOString().split('T')[0]}`;
+            const body = `## Automated Security Scan Report
+
+            The weekly pip-audit scan has detected vulnerabilities in project dependencies.
+
+            **Workflow Run:** [View Details](https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }})
+
+            ### Next Steps
+            1. Review the workflow artifacts for detailed vulnerability information
+            2. Update affected dependencies to patched versions
+            3. If no patch is available, consider alternative packages or mitigations
+
+            ---
+            *This issue was automatically created by the security-scan workflow.*`;
+
+            // Check for existing open issue
+            const issues = await github.rest.issues.listForRepo({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              state: 'open',
+              labels: 'security,dependencies'
+            });
+
+            const existingIssue = issues.data.find(i => i.title.includes('Weekly Security Scan'));
+
+            if (!existingIssue) {
+              await github.rest.issues.create({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                title: title,
+                body: body,
+                labels: ['security', 'dependencies', 'automated']
+              });
+            }
