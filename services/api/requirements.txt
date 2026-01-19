@@ -1,0 +1,26 @@
+# Engineer Team API Dependencies
+# FastAPI and ASGI server
+fastapi>=0.115.0
+uvicorn[standard]>=0.32.0
+pydantic>=2.10.0
+
+# Async HTTP client
+httpx>=0.28.0
+
+# Redis async client
+redis>=5.2.0
+
+# Vector database
+qdrant-client>=1.12.0
+
+# Graph database
+neo4j>=5.26.0
+
+# ML embeddings
+sentence-transformers>=3.3.0
+
+# Rate limiting
+slowapi>=0.1.9
+
+# Metrics
+prometheus-client>=0.21.0

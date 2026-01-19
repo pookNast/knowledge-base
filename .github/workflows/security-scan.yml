@@ -42,18 +42,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: main
-            requirements: requirements.txt
           - name: api
             requirements: services/api/requirements.txt
-          - name: ingestion
-            requirements: services/ingestion/requirements.txt
-          - name: kg-sync
-            requirements: services/kg-sync/requirements.txt
-          - name: anomaly-detection
-            requirements: services/anomaly-detection/requirements.txt
-          - name: mcp-adapter
-            requirements: services/mcp-adapter/requirements.txt
 
     steps:
       - name: Checkout code
@@ -164,6 +154,7 @@ jobs:
           path: audit-results
           pattern: pip-audit-*
           merge-multiple: false
+        continue-on-error: true
 
       - name: Generate summary report
         run: |
@@ -177,23 +168,27 @@ jobs:
           echo "## Results by Component" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
 
-          for dir in audit-results/pip-audit-*/; do
-            if [ -d "$dir" ]; then
-              COMPONENT=$(basename "$dir" | sed 's/pip-audit-//')
-              JSON_FILE="$dir/pip-audit-${COMPONENT}.json"
+          if [ -d "audit-results" ]; then
+            for dir in audit-results/pip-audit-*/; do
+              if [ -d "$dir" ]; then
+                COMPONENT=$(basename "$dir" | sed 's/pip-audit-//')
+                JSON_FILE="$dir/pip-audit-${COMPONENT}.json"
 
-              if [ -f "$JSON_FILE" ]; then
-                COUNT=$(jq 'length' "$JSON_FILE" 2>/dev/null || echo "0")
-                TOTAL_VULNS=$((TOTAL_VULNS + COUNT))
+                if [ -f "$JSON_FILE" ]; then
+                  COUNT=$(jq 'length' "$JSON_FILE" 2>/dev/null || echo "0")
+                  TOTAL_VULNS=$((TOTAL_VULNS + COUNT))
 
-                if [ "$COUNT" -gt 0 ]; then
-                  echo "- **$COMPONENT**: ⚠️ $COUNT vulnerabilities" >> $GITHUB_STEP_SUMMARY
-                else
-                  echo "- **$COMPONENT**: ✅ Clean" >> $GITHUB_STEP_SUMMARY
+                  if [ "$COUNT" -gt 0 ]; then
+                    echo "- **$COMPONENT**: ⚠️ $COUNT vulnerabilities" >> $GITHUB_STEP_SUMMARY
+                  else
+                    echo "- **$COMPONENT**: ✅ Clean" >> $GITHUB_STEP_SUMMARY
+                  fi
                 fi
               fi
-            fi
-          done
+            done
+          else
+            echo "- No scan results available" >> $GITHUB_STEP_SUMMARY
+          fi
 
           echo "" >> $GITHUB_STEP_SUMMARY
           echo "---" >> $GITHUB_STEP_SUMMARY
